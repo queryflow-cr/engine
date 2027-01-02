@@ -3565,8 +3565,12 @@ module QueryFlow
           AggregateExpr.new(AggregateFunc::ArrayAgg, plan_expr(fn.args[0], schema, scope), filter: flt, order_by: ob)
         else
           if udaf = @session.udaf?(fn.name)
-            arg_e = fn.args.empty? ? nil : plan_expr(fn.args[0], schema, scope)
-            AggregateExpr.new(AggregateFunc::Udf, arg_e, filter: flt, order_by: ob, udaf: udaf)
+            if fn.args.size > 2
+              raise ParseError.new("#{fn.name.upcase} expects at most 2 arguments", Span.new(1, 1, 0))
+            end
+            arg_e = fn.args.size >= 1 ? plan_expr(fn.args[0], schema, scope) : nil
+            second_e = fn.args.size >= 2 ? plan_expr(fn.args[1], schema, scope) : nil
+            AggregateExpr.new(AggregateFunc::Udf, arg_e, second_expr: second_e, filter: flt, order_by: ob, udaf: udaf)
           else
             nil
           end

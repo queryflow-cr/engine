@@ -43,6 +43,88 @@ private def exec_ddl(session : QueryFlow::Session, sql : String) : Nil
   batches.each(&.release)
 end
 
+private class WeightedSumAccumulator < QueryFlow::GroupsAccumulator
+  @sums = [] of Int64
+  @seen = [] of Bool
+
+  def output_type : Arrow::DataType
+    Arrow::DataType.int64
+  end
+
+  private def ensure_groups(total_groups : Int32) : Nil
+    while @sums.size < total_groups
+      @sums << 0_i64
+      @seen << false
+    end
+  end
+
+  def update_batch(
+    values : Arrow::ColumnArray?,
+    group_ids : Pointer(Int32),
+    row_count : Int32,
+    total_groups : Int32,
+  ) : Nil
+    raise QueryFlow::UnsupportedError.new("WeightedSumAccumulator requires 2 arguments")
+  end
+
+  def update_batch_indexed(
+    values : Arrow::ColumnArray?,
+    row_indices : Pointer(Int32),
+    group_ids : Pointer(Int32),
+    count : Int32,
+    total_groups : Int32,
+  ) : Nil
+    raise QueryFlow::UnsupportedError.new("WeightedSumAccumulator requires 2 arguments")
+  end
+
+  def update_batch_pair(
+    left : Arrow::ColumnArray,
+    right : Arrow::ColumnArray,
+    group_ids : Pointer(Int32),
+    row_count : Int32,
+    total_groups : Int32,
+  ) : Nil
+    ensure_groups(total_groups)
+    la = left.as(Arrow::Int64Array)
+    ra = right.as(Arrow::Int64Array)
+    row_count.times do |r|
+      next if la.null?(r) || ra.null?(r)
+      gid = group_ids[r]
+      @sums[gid] += la.raw_value(r) * ra.raw_value(r)
+      @seen[gid] = true
+    end
+  end
+
+  def update_batch_pair_indexed(
+    left : Arrow::ColumnArray,
+    right : Arrow::ColumnArray,
+    row_indices : Pointer(Int32),
+    group_ids : Pointer(Int32),
+    count : Int32,
+    total_groups : Int32,
+  ) : Nil
+    ensure_groups(total_groups)
+    la = left.as(Arrow::Int64Array)
+    ra = right.as(Arrow::Int64Array)
+    count.times do |k|
+      r = row_indices[k]
+      next if la.null?(r) || ra.null?(r)
+      gid = group_ids[k]
+      @sums[gid] += la.raw_value(r) * ra.raw_value(r)
+      @seen[gid] = true
+    end
+  end
+
+  def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
+    ensure_groups(total_groups)
+    vals = Array(Int64?).new(total_groups) { |g| @seen[g] ? @sums[g] : nil }
+    Arrow::Int64Array.from_nullable(vals, pool: pool)
+  end
+
+  def release : Nil
+  end
+end
+
 describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schema & DataFrame Parity" do
   it "executes DDL/DML/Utility statements (CREATE TABLE/VIEW/EXTERNAL, CTAS, INSERT, DROP, VALUES, COPY, SHOW, DESCRIBE, SET)" do
     with_checked_pool do |pool|
@@ -519,6 +601,36 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
         QueryFlow::InlineRangeTable.new(sch, s, e)
       end
       collect_i64(session, "SELECT x FROM seq_tvf(1, 4) AS g(x) ORDER BY x").should eq([1_i64, 2_i64, 3_i64, 4_i64])
+    end
+  end
+
+  it "dispatches 2-argument UDAFs via SQL (global, grouped, and FILTER)" do
+    with_checked_pool do |pool|
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
+
+      session.register_udaf("weighted_sum", Arrow::DataType.int64) do |_p|
+        WeightedSumAccumulator.new
+      end
+
+      # Global 2-arg UDAF: 10*2 + 20*3 + 30*4 = 200
+      collect_i64(
+        session,
+        "SELECT weighted_sum(v, w) FROM (VALUES (10, 2), (20, 3), (30, 4)) AS t(v, w)"
+      ).should eq([200_i64])
+
+      # Grouped 2-arg UDAF with FILTER (WHERE ...)
+      rows = collect_i64(
+        session,
+        "SELECT weighted_sum(v, w) FILTER (WHERE v > 5) " \
+        "FROM (VALUES (1, 10, 2), (1, 3, 99), (1, 20, 3), (2, 10, 5), (2, 2, 100)) AS t(g, v, w) " \
+        "GROUP BY g ORDER BY g"
+      )
+      rows.should eq([80_i64, 50_i64])
+
+      # More than 2 arguments raises ParseError
+      expect_raises(SqlParser::ParseError, /at most 2 arguments/) do
+        session.sql("SELECT weighted_sum(a, b, c) FROM (VALUES (1, 2, 3)) AS t(a, b, c)")
+      end
     end
   end
 
